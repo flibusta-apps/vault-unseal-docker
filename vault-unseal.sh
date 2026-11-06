@@ -24,7 +24,7 @@ for k in $VAULT_KEYS; do
 
         vault operator unseal "$k" > /dev/null
         code=$?
-        if [ $? -ne 0 ] ; then
+        if [ $code -ne 0 ] ; then
             echo "unseal returned a bad exit code ($code). terminating..."
             exit $code
         fi
@@ -34,4 +34,13 @@ for k in $VAULT_KEYS; do
         exit 1
     fi
 done
+
+# Loop finished (no keys configured or all keys used): report the real seal state.
+vault status > /dev/null
+st=$?
+if [ $st -ne 0 ]; then
+    echo "vault is still sealed or unreachable after applying keys (status $st). terminating..."
+    exit 1
+fi
+echo "vault is unsealed"
 
