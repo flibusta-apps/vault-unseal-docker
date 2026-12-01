@@ -1,165 +1,80 @@
 # Vault Unsealer for Docker
 
-Unseal a [vault](https://www.vaultproject.io) with a docker container given only environment variables.
+> **Prefer [Vault auto-unseal](https://developer.hashicorp.com/vault/docs/configuration/seal) with a KMS, HSM, or separate Vault Transit instance.** If using Shamir, keep shares with separate custodians and do not store a full quorum in one place. Any job that can submit a full quorum is itself a compromise point, even if the shares are mounted from separate Secrets. Prefer an operator-led unseal when that distinction matters.
 
-[![Foo](https://img.shields.io/docker/pulls/blockloop/vault-unseal.svg)](https://hub.docker.com/r/blockloop/vault-unseal/)
+This image submits Shamir shares to an existing, initialized Vault. The unseal endpoint does not need a Vault token. Do not give the unsealer a root token or Vault storage credentials.
 
-This project was initially created to run as a kubernetes job to unseal a vault within the same cluster. This gives you the ability to pass env variables to a docker container and have it unseal a vault with the given keys. This image is based on the official vault image so many of the variables are the same. 
+## Configuration
 
-`VAULT_ADDR` - the location of the vault server. You must specify the protocol (i.e. VAULT_ADDR=http://vault:8200)
+- `VAULT_ADDR`: the Vault HTTPS endpoint, including the port (for example, `https://vault.default.svc:8200`). In an HA deployment, target the specific sealed node rather than a service that can distribute requests across nodes.
+- `VAULT_CACERT`: path to the trusted CA PEM bundle. The Vault listener must present a certificate whose SAN matches the hostname in `VAULT_ADDR`; leave TLS verification enabled.
+- `UNSEAL_KEY_DIR`: directory containing read-only mounted files named `unseal_key_*`, each with one share. When this directory is configured, environment shares are ignored. For legacy deployments only, `VAULT_UNSEAL_KEY_1` through `VAULT_UNSEAL_KEY_15` still work. The script unsets them before launching Vault, but they can remain visible in the initial container environment; migrate to files.
+- `UNSEAL_MODE`: defaults to `once`. The process exits `0` when Vault is unsealed and nonzero if the attempt fails or Vault remains sealed. Use this mode for a Kubernetes Job. Set `UNSEAL_MODE=loop` only for a long-running deployment that must recheck the seal state; it logs failures and retries every `INTERVAL` seconds (default `30`).
 
-`VAULT_UNSEAL_KEY_X` - this is the format of the unseal keys. In Kubernetes these are stored in a secret store and mounted to the Vault Unsealer Job as environment variables.
+## Example Kubernetes Job
 
-This container will loop up to 15 times, as many times as it can until vault is either unsealed or it returns an error. Each time it loops it checks the vault status and then, if the vault is still sealed, it runs `unseal` with the next key, or if it is unsealed, it exists 0. 
+This fallback example assumes an existing TLS-enabled Vault at `vault.default.svc` and a ConfigMap named `vault-ca` with the key `ca.crt`. For example, configure the Vault server listener with its own mounted certificate and private key:
 
-## Instructions
+```hcl
+listener "tcp" {
+  address       = "0.0.0.0:8200"
+  tls_cert_file = "/vault/tls/tls.crt"
+  tls_key_file  = "/vault/tls/tls.key"
+}
+```
 
-1. Set vault key environment variables  as `VAULT_UNSEAL_KEY_1`, `VAULT_UNSEAL_KEY_2`, etc. 
-2. Set vault key address as `VAULT_ADDR`
-3. Optionally set `VAULT_SKIP_VERIFY` to 1. 
-4. Check the [vault docs](https://www.vaultproject.io/docs/commands/environment.html) on environment variables to see all of your options. 
-5. Run the container and watch it unseal your vault.
-
-## Example Kubernetes Config
+The three Secrets below illustrate a 3-share threshold; adjust the projected sources to match your setup. Have custodians provide the shares for the recovery operation, keep them out of version control, restrict access to the Job and Secrets, and remove the temporary Secrets and Job after use. Do not leave a standing quorum in the cluster.
 
 ```yaml
----
-apiVersion: v1
-kind: Secret
-metadata:
-  name: vault-secret-config-s3
-  namespace: default
-type: Opaque
-data:
-  access_key: <base64 encoded s3 access key>
-  secret_key: <base64 encoded s3 secret key>
-  unseal_key_1: <base64 encoded unseal key 1>
-  unseal_key_2: <base64 encoded unseal key 2>
-  unseal_key_3: <base64 encoded unseal key 3>
-  unseal_key_4: <base64 encoded unseal key 4>
-  unseal_key_5: <base64 encoded unseal key 5>
-  root_token: <base64 encoded root token>
-
----
-apiVersion: v1
-kind: ConfigMap
-metadata:
-  name: vault-config-file
-data:
-  config.hcl: |-
-    backend "s3" {}
-    listener "tcp" {
-      address = "0.0.0.0:8200"
-      tls_disable = 1
-    }
-
----
-apiVersion: extensions/v1beta1
-kind: Deployment
-metadata:
-  name: vault
-spec:
-  replicas: 1
-  template:
-    metadata:
-      labels:
-        app: vault
-    spec:
-      volumes:
-      - name: configmap
-        configMap:
-          name: vault-config-file
-      containers:
-      - name: vault
-        image: vault:0.6.4
-        args: ["server"]
-        securityContext:
-          capabilities:
-            add:
-              - IPC_LOCK
-        ports:
-        - containerPort: 8200
-        imagePullPolicy: Always
-        volumeMounts:
-        - mountPath: /vault/config
-          name: configmap
-        env:
-          - name: VAULT_ADDR
-            value: http://127.0.0.1:8200
-          - name: VAULT_SKIP_VERIFY
-            value: "1"
-          - name: AWS_S3_BUCKET
-            value: <my bucket name>
-          - name: AWS_DEFAULT_REGION
-            value: <my region>
-          - name: AWS_ACCESS_KEY_ID
-            valueFrom:
-              secretKeyRef:
-                name: vault-secret-config-s3
-                key: access_key
-          - name: AWS_SECRET_ACCESS_KEY
-            valueFrom:
-              secretKeyRef:
-                name: vault-secret-config-s3
-                key: secret_key
-          - name: VAULT_TOKEN
-            valueFrom:
-              secretKeyRef:
-                name: vault-secret-config-s3
-                key: root_token
-
----
-apiVersion: v1
-kind: Service
-metadata:
-  creationTimestamp: null
-  labels:
-    app: vault
-  name: vault
-spec:
-  ports:
-  - port: 8200
-    protocol: TCP
-    targetPort: 8200
-  selector:
-    app: vault
-  sessionAffinity: None
-  type: ClusterIP
-
-
----
 apiVersion: batch/v1
 kind: Job
 metadata:
   name: vault-unseal
+  namespace: default
 spec:
+  backoffLimit: 3
   template:
-    metadata:
-      name: vault-unseal
     spec:
-      restartPolicy: OnFailure
+      restartPolicy: Never
+      automountServiceAccountToken: false
       containers:
-      - name: vault-unseal
-        image: blockloop/vault-unseal
-        env:
-          - name: VAULT_ADDR
-            value: http://vault:8200
-          - name: VAULT_SKIP_VERIFY
-            value: "1"
-          - name: VAULT_UNSEAL_KEY_1
-            valueFrom:
-              secretKeyRef:
-                name: vault-secret-config-s3
-                key: unseal_key_1
-          - name: VAULT_UNSEAL_KEY_2
-            valueFrom:
-              secretKeyRef:
-                name: vault-secret-config-s3
-                key: unseal_key_2
-          - name: VAULT_UNSEAL_KEY_3
-            valueFrom:
-              secretKeyRef:
-                name: vault-secret-config-s3
-                key: unseal_key_3
-
+        - name: vault-unseal
+          image: ghcr.io/flibusta-apps/vault-unseal-docker:<tag>
+          env:
+            - name: VAULT_ADDR
+              value: https://vault.default.svc:8200
+            - name: VAULT_CACERT
+              value: /vault-ca/ca.crt
+            - name: UNSEAL_KEY_DIR
+              value: /vault-shares
+          volumeMounts:
+            - name: vault-ca
+              mountPath: /vault-ca
+              readOnly: true
+            - name: vault-shares
+              mountPath: /vault-shares
+              readOnly: true
+      volumes:
+        - name: vault-ca
+          configMap:
+            name: vault-ca
+        - name: vault-shares
+          projected:
+            defaultMode: 0400
+            sources:
+              - secret:
+                  name: vault-unseal-share-1
+                  items:
+                    - key: share
+                      path: unseal_key_1
+              - secret:
+                  name: vault-unseal-share-2
+                  items:
+                    - key: share
+                      path: unseal_key_2
+              - secret:
+                  name: vault-unseal-share-3
+                  items:
+                    - key: share
+                      path: unseal_key_3
 ```
